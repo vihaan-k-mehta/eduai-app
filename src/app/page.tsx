@@ -39,7 +39,7 @@ export default function Home() {
             <span className="block text-blue-600">Made Simple</span>
           </h1>
           <p className="text-xl text-slate-600 dark:text-slate-400 max-w-3xl mx-auto mb-10">
-            Grade assignments in seconds, generate standards-aligned lesson plans, and get instant AI feedback.
+            Grade assignments in seconds, generate lesson plans, and get instant AI feedback.
             Save up to 20 hours per week and focus on what matters most — your students.
           </p>
           <div className="flex flex-col sm:flex-row gap-4 justify-center">
@@ -64,12 +64,12 @@ export default function Home() {
             <FeatureCard
               icon={<FileCheck className="h-8 w-8" />}
               title="Automated Grading"
-              description="AI grades assignments based on your rubrics. Integrates with Schoology via REST API."
+              description="AI suggests grades from your rubrics. Can import submissions from Canvas."
             />
             <FeatureCard
               icon={<BookOpen className="h-8 w-8" />}
               title="Lesson Plan Generator"
-              description="Create standards-aligned lesson plans and activities based on your previous lessons."
+              description="Create lesson plans and activities from a topic, subject and grade level."
             />
             <FeatureCard
               icon={<MessageSquare className="h-8 w-8" />}

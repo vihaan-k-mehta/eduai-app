@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   GraduationCap, FileCheck, BookOpen, MessageSquare, BarChart3,
   Home, Settings, Upload, Send, Sparkles, Users, CheckCircle2,
@@ -98,7 +98,7 @@ interface PendingGrade {
   assignmentTitle: string;
   classSection: string;
   studentWork: string;
-  suggestedGrade: number;
+  suggestedGrade: number | null; // null: the reply held no score, so the teacher gives one
   maxPoints: number;
   aiFeedback: string;
   rubricScores?: Record<string, { points: number; feedback: string }>;
@@ -117,32 +117,28 @@ interface GradedAssignment {
   gradedAt: string;
 }
 
-// Default class sections
-const DEFAULT_CLASSES: ClassSection[] = [
-  { id: "7a", name: "7A", subject: "Math", grade: "7th", studentCount: 28, schedule: [
-    { day: "Mon", time: "8:00 AM", duration: "45 min" },
-    { day: "Wed", time: "8:00 AM", duration: "45 min" },
-    { day: "Fri", time: "8:00 AM", duration: "45 min" },
-  ]},
-  { id: "7b", name: "7B", subject: "Math", grade: "7th", studentCount: 26, schedule: [
-    { day: "Mon", time: "9:00 AM", duration: "45 min" },
-    { day: "Wed", time: "9:00 AM", duration: "45 min" },
-    { day: "Fri", time: "9:00 AM", duration: "45 min" },
-  ]},
-  { id: "7c", name: "7C", subject: "Math", grade: "7th", studentCount: 30, schedule: [
-    { day: "Mon", time: "10:00 AM", duration: "45 min" },
-    { day: "Wed", time: "10:00 AM", duration: "45 min" },
-    { day: "Fri", time: "10:00 AM", duration: "45 min" },
-  ]},
-  { id: "8a", name: "8A", subject: "Science", grade: "8th", studentCount: 25, schedule: [
-    { day: "Tue", time: "8:00 AM", duration: "45 min" },
-    { day: "Thu", time: "8:00 AM", duration: "45 min" },
-  ]},
-  { id: "8b", name: "8B", subject: "Science", grade: "8th", studentCount: 27, schedule: [
-    { day: "Tue", time: "9:00 AM", duration: "45 min" },
-    { day: "Thu", time: "9:00 AM", duration: "45 min" },
-  ]},
-];
+// The teacher adds their own classes.
+const DEFAULT_CLASSES: ClassSection[] = [];
+
+// A date such as "2026-12-30" is a day on the teacher's calendar. `new Date("2026-12-30")` would read it
+// as midnight UTC, which is still the day before in the Americas.
+const parseDay = (day: string) => {
+  const [y, m, d] = day.slice(0, 10).split("-").map(Number);
+  return new Date(y, m - 1, d);
+};
+const toDay = (date: Date) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const showDay = (day: string) => parseDay(day).toLocaleDateString();
+
+const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+
+// The grading route answers in prose ("## Grade: B+ (88%)"), so the score is read out of it.
+const readScore = (text: string, maxPoints: number) => {
+  const percent = text.match(/Grade:[^\n]*?\(\s*(\d+(?:\.\d+)?)\s*%\s*\)/i);
+  return percent ? Math.round((Number(percent[1]) / 100) * maxPoints) : null;
+};
+
+const STORE_KEY = "eduai-data-v1";
 
 export default function Dashboard() {
   const [activeTab, setActiveTab] = useState<Tab>("overview");
@@ -152,6 +148,41 @@ export default function Dashboard() {
   const [classes, setClasses] = useState<ClassSection[]>(DEFAULT_CLASSES);
   const [pendingGrades, setPendingGrades] = useState<PendingGrade[]>([]);
   const [gradedAssignments, setGradedAssignments] = useState<GradedAssignment[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [saveError, setSaveError] = useState(false);
+
+  /* eslint-disable react-hooks/set-state-in-effect -- browser storage can only be used after mount */
+  // Read the stored work once, in the browser. Nothing is written until this has run, so the empty
+  // first render can never replace what was saved.
+  useEffect(() => {
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(STORE_KEY);
+      const saved = JSON.parse(raw || "{}");
+      const list = <T,>(value: unknown) => (Array.isArray(value) ? (value as T[]) : []);
+      setScheduledLessons(list<ScheduledLesson>(saved.scheduledLessons));
+      setAssignments(list<Assignment>(saved.assignments));
+      setSavedLessonPlans(list<SavedLessonPlan>(saved.savedLessonPlans));
+      setClasses(list<ClassSection>(saved.classes));
+      setPendingGrades(list<PendingGrade>(saved.pendingGrades));
+      setGradedAssignments(list<GradedAssignment>(saved.gradedAssignments));
+    } catch {
+      // Unreadable: keep a copy before anything is written over it.
+      try { if (raw) localStorage.setItem(`${STORE_KEY}-unreadable`, raw); } catch {}
+    }
+    setLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!loaded) return;
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify({ scheduledLessons, assignments, savedLessonPlans, classes, pendingGrades, gradedAssignments }));
+      setSaveError(false);
+    } catch {
+      setSaveError(true); // storage full or blocked
+    }
+  }, [loaded, scheduledLessons, assignments, savedLessonPlans, classes, pendingGrades, gradedAssignments]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   const addLessonToCalendar = (lesson: Omit<ScheduledLesson, "id">) => {
     const newLesson: ScheduledLesson = {
@@ -181,10 +212,11 @@ export default function Dashboard() {
   const addLessonPlanToHistory = (plan: Omit<SavedLessonPlan, "id" | "createdAt">) => {
     const newPlan: SavedLessonPlan = {
       ...plan,
-      id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      id: newId(),
       createdAt: new Date().toISOString(),
     };
     setSavedLessonPlans((prev) => [newPlan, ...prev]);
+    return newPlan.id;
   };
 
   const removeLessonPlan = (id: string) => {
@@ -198,19 +230,23 @@ export default function Dashboard() {
       createdAt: new Date().toISOString(),
       status: "pending",
     };
-    setPendingGrades((prev) => [newGrade, ...prev]);
+    // Grading the same work again replaces the waiting suggestion instead of queueing it twice.
+    setPendingGrades((prev) => [newGrade, ...prev.filter((p) =>
+      p.studentName !== grade.studentName || p.assignmentTitle !== grade.assignmentTitle || p.studentWork !== grade.studentWork)]);
   };
 
   const approvePendingGrade = (id: string, finalGrade?: number, finalFeedback?: string) => {
     const pending = pendingGrades.find(p => p.id === id);
     if (!pending) return;
+    const score = finalGrade ?? pending.suggestedGrade;
+    if (score === null) return;
 
     const graded: GradedAssignment = {
       id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
       studentName: pending.studentName,
       assignmentTitle: pending.assignmentTitle,
       classSection: pending.classSection,
-      grade: finalGrade ?? pending.suggestedGrade,
+      grade: score,
       maxPoints: pending.maxPoints,
       feedback: finalFeedback ?? pending.aiFeedback,
       gradedAt: new Date().toISOString(),
@@ -258,6 +294,11 @@ export default function Dashboard() {
           </div>
         </nav>
 
+        <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
+          Your work, including student work waiting for approval, is saved in this browser on this device.
+          Grading and AI checks send the text you paste to outside AI services.
+          {saveError && <strong role="alert" className="block text-red-600 dark:text-red-400 mt-1">Could not save: this browser&apos;s storage is full or blocked.</strong>}
+        </p>
         <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
           <NavItem icon={<Settings />} label="Settings" active={false} onClick={() => {}} />
         </div>
@@ -265,12 +306,17 @@ export default function Dashboard() {
 
       {/* Main Content */}
       <main className="flex-1 p-8 overflow-auto">
-        {activeTab === "overview" && <OverviewTab assignmentCount={assignments.length} lessonCount={savedLessonPlans.length} pendingCount={pendingGrades.length} classCount={classes.length} />}
+        {activeTab === "overview" && <OverviewTab assignmentCount={assignments.length} lessonCount={savedLessonPlans.length} pendingCount={pendingGrades.length} classCount={classes.length} activity={[
+          ...assignments.map((a) => ({ at: a.createdAt, text: `Created assignment "${a.title}"` })),
+          ...savedLessonPlans.map((p) => ({ at: p.createdAt, text: `Saved a lesson plan on ${p.topic}` })),
+          ...pendingGrades.map((p) => ({ at: p.createdAt, text: `AI suggested a grade for ${p.studentName}, ${p.assignmentTitle}` })),
+          ...gradedAssignments.map((g) => ({ at: g.gradedAt, text: `Approved a grade for ${g.studentName}, ${g.assignmentTitle}` })),
+        ].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 5)} />}
         {activeTab === "assignments" && <AssignmentsTab assignments={assignments} onAddAssignment={addAssignment} onRemoveAssignment={removeAssignment} onAddToCalendar={addLessonToCalendar} onGoToCalendar={() => setActiveTab("calendar")} />}
         {activeTab === "grading" && <GradingTab assignments={assignments} pendingGrades={pendingGrades} onAddPendingGrade={addPendingGrade} onApproveGrade={approvePendingGrade} onRejectGrade={rejectPendingGrade} />}
         {activeTab === "lessons" && <LessonsTab onAddToCalendar={addLessonToCalendar} onGoToCalendar={() => setActiveTab("calendar")} savedPlans={savedLessonPlans} onSavePlan={addLessonPlanToHistory} onRemovePlan={removeLessonPlan} />}
-        {activeTab === "calendar" && <CalendarTab scheduledLessons={scheduledLessons} setScheduledLessons={setScheduledLessons} onRemoveLesson={removeLessonFromCalendar} assignments={assignments} savedPlans={savedLessonPlans} classes={classes} />}
-        {activeTab === "chat" && <ChatTab onCreateAssignment={addAssignment} onCreateLessonPlan={addLessonPlanToHistory} onAddPendingGrade={addPendingGrade} classes={classes} />}
+        {activeTab === "calendar" && <CalendarTab scheduledLessons={scheduledLessons} setScheduledLessons={setScheduledLessons} onRemoveLesson={removeLessonFromCalendar} assignments={assignments} savedPlans={savedLessonPlans} onSavePlan={addLessonPlanToHistory} classes={classes} onAddClass={addClass} onRemoveClass={removeClass} />}
+        {activeTab === "chat" && <ChatTab onCreateAssignment={addAssignment} onCreateLessonPlan={addLessonPlanToHistory} onAddPendingGrade={addPendingGrade} onAddToCalendar={addLessonToCalendar} />}
         {activeTab === "analytics" && <AnalyticsTab />}
         {activeTab === "canvas" && <CanvasTab />}
       </main>
@@ -294,7 +340,15 @@ function NavItem({ icon, label, active, onClick }: { icon: React.ReactNode; labe
   );
 }
 
-function OverviewTab({ assignmentCount, lessonCount, pendingCount, classCount }: { assignmentCount: number; lessonCount: number; pendingCount: number; classCount: number }) {
+const ago = (iso: string) => {
+  const minutes = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)} h ago`;
+  return new Date(iso).toLocaleDateString();
+};
+
+function OverviewTab({ assignmentCount, lessonCount, pendingCount, classCount, activity }: { assignmentCount: number; lessonCount: number; pendingCount: number; classCount: number; activity: { at: string; text: string }[] }) {
   return (
     <div>
       <h1 className="text-3xl font-bold text-slate-900 dark:text-white mb-6">Welcome back, Teacher!</h1>
@@ -308,9 +362,8 @@ function OverviewTab({ assignmentCount, lessonCount, pendingCount, classCount }:
         <div className="bg-white dark:bg-slate-800 rounded-2xl p-6">
           <h3 className="font-semibold text-lg text-slate-900 dark:text-white mb-4">Recent Activity</h3>
           <div className="space-y-3">
-            <ActivityItem text="Graded 24 math assignments" time="2 hours ago" />
-            <ActivityItem text="Generated lesson plan for Chapter 5" time="Yesterday" />
-            <ActivityItem text="Class performance report generated" time="2 days ago" />
+            {activity.length === 0 && <p className="text-slate-500 dark:text-slate-400">Nothing yet. What you create and grade will show here.</p>}
+            {activity.map((a, i) => <ActivityItem key={i} text={a.text} time={ago(a.at)} />)}
           </div>
         </div>
         <div className="bg-white dark:bg-slate-800 rounded-2xl p-6">
@@ -382,7 +435,8 @@ interface GradingTabProps {
   onRejectGrade: (id: string) => void;
 }
 
-function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade }: GradingTabProps) {
+function GradingTab({ assignments, pendingGrades, onAddPendingGrade, onApproveGrade, onRejectGrade }: GradingTabProps) {
+  const [studentName, setStudentName] = useState("");
   const [rubric, setRubric] = useState("");
   const [studentWork, setStudentWork] = useState("");
   const [assignmentType, setAssignmentType] = useState("");
@@ -393,7 +447,7 @@ function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade 
   const [aiDetection, setAiDetection] = useState<AIDetectionResult | null>(null);
   const [detectionError, setDetectionError] = useState("");
   const [showPendingGrades, setShowPendingGrades] = useState(false);
-  const [editingGrade, setEditingGrade] = useState<{ id: string; grade: number; feedback: string } | null>(null);
+  const [editingGrade, setEditingGrade] = useState<{ id: string; grade: number | null; feedback: string } | null>(null);
 
   // Canvas state
   const [showCanvasImport, setShowCanvasImport] = useState(false);
@@ -576,6 +630,22 @@ function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade 
             setGradeToPost(String(data.rubricGrades.totalScore));
           }
         }
+
+        // Every AI grade waits for the teacher to approve it.
+        const assignment = assignments.find(a => a.id === selectedAssignment);
+        const maxPoints = selectedCanvasSubmission
+          ? selectedCanvasAssignment?.points_possible || 100
+          : assignment?.totalPoints || 100;
+        const total = data.rubricGrades?.totalScore ?? data.suggestedGrade;
+        onAddPendingGrade({
+          studentName: selectedCanvasSubmission?.user?.name || studentName.trim() || "Unnamed student",
+          assignmentTitle: (selectedCanvasSubmission ? selectedCanvasAssignment?.name : assignment?.title) || assignmentType || "Pasted work",
+          classSection: "",
+          studentWork,
+          suggestedGrade: typeof total === "number" ? total : readScore(data.feedback || "", maxPoints),
+          maxPoints,
+          aiFeedback: data.feedback,
+        });
       }
     } catch {
       setFeedback("Failed to grade assignment. Please try again.");
@@ -667,13 +737,13 @@ function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade 
                 <div className="flex justify-between items-start mb-3">
                   <div>
                     <h4 className="font-medium text-slate-900 dark:text-white">{pg.studentName}</h4>
-                    <p className="text-sm text-slate-500 dark:text-slate-400">{pg.assignmentTitle} • {pg.classSection}</p>
+                    <p className="text-sm text-slate-500 dark:text-slate-400">{[pg.assignmentTitle, pg.classSection].filter(Boolean).join(" • ")}</p>
                   </div>
                   <div className="text-right">
                     <span className="text-lg font-bold text-purple-600 dark:text-purple-400">
-                      {editingGrade?.id === pg.id ? editingGrade.grade : pg.suggestedGrade}/{pg.maxPoints}
+                      {(editingGrade?.id === pg.id ? editingGrade.grade : pg.suggestedGrade) ?? "?"}/{pg.maxPoints}
                     </span>
-                    <p className="text-xs text-slate-500">AI Suggested</p>
+                    <p className="text-xs text-slate-500">{pg.suggestedGrade === null ? "No score in the reply" : "AI Suggested"}</p>
                   </div>
                 </div>
 
@@ -683,8 +753,8 @@ function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade 
                       <label className="text-sm text-slate-600 dark:text-slate-400">Adjust Grade:</label>
                       <input
                         type="number"
-                        value={editingGrade.grade}
-                        onChange={(e) => setEditingGrade({ ...editingGrade, grade: Number(e.target.value) })}
+                        value={editingGrade.grade ?? ""}
+                        onChange={(e) => setEditingGrade({ ...editingGrade, grade: e.target.value === "" ? null : Number(e.target.value) })}
                         max={pg.maxPoints}
                         className="w-full mt-1 p-2 bg-slate-50 dark:bg-slate-700 rounded-lg border-0"
                       />
@@ -699,8 +769,9 @@ function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade 
                     </div>
                     <div className="flex gap-2">
                       <button
-                        onClick={() => { onApproveGrade(pg.id, editingGrade.grade, editingGrade.feedback); setEditingGrade(null); }}
-                        className="flex-1 bg-green-600 text-white py-2 rounded-lg hover:bg-green-700"
+                        onClick={() => { onApproveGrade(pg.id, editingGrade.grade ?? undefined, editingGrade.feedback); setEditingGrade(null); }}
+                        disabled={editingGrade.grade === null}
+                        className="flex-1 bg-green-600 text-white py-2 rounded-lg hover:bg-green-700 disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-4 w-4 inline mr-1" /> Approve
                       </button>
@@ -724,7 +795,8 @@ function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade 
                       </button>
                       <button
                         onClick={() => onApproveGrade(pg.id)}
-                        className="flex-1 bg-green-600 text-white py-2 rounded-lg hover:bg-green-700 text-sm"
+                        disabled={pg.suggestedGrade === null}
+                        className="flex-1 bg-green-600 text-white py-2 rounded-lg hover:bg-green-700 text-sm disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-4 w-4 inline mr-1" /> Quick Approve
                       </button>
@@ -837,6 +909,18 @@ function GradingTab({ assignments, pendingGrades, onApproveGrade, onRejectGrade 
                     <option key={a.id} value={a.id}>{a.title} ({a.subject})</option>
                   ))}
                 </select>
+              </div>
+            )}
+            {!selectedCanvasSubmission && (
+              <div className="mb-4">
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-2">Student name (optional)</label>
+                <input
+                  type="text"
+                  value={studentName}
+                  onChange={(e) => setStudentName(e.target.value)}
+                  placeholder="Shown in the approval queue"
+                  className="w-full p-3 bg-slate-50 dark:bg-slate-700 rounded-xl border-0 focus:ring-2 focus:ring-blue-500"
+                />
               </div>
             )}
             <div className="mb-4">
@@ -1132,7 +1216,7 @@ function LessonsTab({ onAddToCalendar, onGoToCalendar, savedPlans, onSavePlan, o
 
   const handleAddToCalendar = () => {
     const today = new Date();
-    setScheduleDate(today.toISOString().split("T")[0]);
+    setScheduleDate(toDay(today));
     setShowScheduleModal(true);
   };
 
@@ -1426,7 +1510,8 @@ function AssignmentsTab({ assignments, onAddAssignment, onRemoveAssignment, onAd
           courseId: selectedCourseId,
           title: assignment.title,
           description: assignment.description,
-          dueDate: assignment.dueDate,
+          // Canvas wants an instant: the end of that day where the teacher is.
+          dueDate: assignment.dueDate ? new Date(parseDay(assignment.dueDate).setHours(23, 59, 59, 0)).toISOString() : "",
           totalPoints: assignment.totalPoints,
           rubricCriteria: assignment.rubricCriteria,
         }),
@@ -1448,7 +1533,7 @@ function AssignmentsTab({ assignments, onAddAssignment, onRemoveAssignment, onAd
 
   const handleAddToCalendar = (assignment: Assignment) => {
     setSchedulingAssignment(assignment);
-    setScheduleDate(assignment.dueDate || new Date().toISOString().split("T")[0]);
+    setScheduleDate(assignment.dueDate || toDay(new Date()));
     setShowScheduleModal(true);
   };
 
@@ -1646,7 +1731,7 @@ function AssignmentsTab({ assignments, onAddAssignment, onRemoveAssignment, onAd
                 <span className="px-3 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 rounded-full">{viewingAssignment.subject}</span>
                 <span className="px-3 py-1 bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300 rounded-full">{viewingAssignment.totalPoints} pts</span>
                 {viewingAssignment.dueDate && (
-                  <span className="px-3 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-300 rounded-full">Due: {new Date(viewingAssignment.dueDate).toLocaleDateString()}</span>
+                  <span className="px-3 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-300 rounded-full">Due: {showDay(viewingAssignment.dueDate)}</span>
                 )}
               </div>
               {viewingAssignment.description && (
@@ -1821,7 +1906,7 @@ function AssignmentsTab({ assignments, onAddAssignment, onRemoveAssignment, onAd
                         {assignment.dueDate && (
                           <>
                             <span className="text-slate-400">•</span>
-                            <span className="text-orange-600">Due {new Date(assignment.dueDate).toLocaleDateString()}</span>
+                            <span className="text-orange-600">Due {showDay(assignment.dueDate)}</span>
                           </>
                         )}
                       </div>
@@ -1899,7 +1984,7 @@ interface ChatTabProps {
   onCreateAssignment: (assignment: Omit<Assignment, "id" | "createdAt">) => void;
   onCreateLessonPlan: (plan: Omit<SavedLessonPlan, "id" | "createdAt">) => void;
   onAddPendingGrade: (grade: Omit<PendingGrade, "id" | "createdAt" | "status">) => void;
-  classes: ClassSection[];
+  onAddToCalendar: (lesson: Omit<ScheduledLesson, "id">) => void;
 }
 
 interface ChatMessage {
@@ -1907,8 +1992,8 @@ interface ChatMessage {
   content: string;
   timestamp?: string;
   action?: {
-    type: "assignment" | "lesson" | "grade";
-    data: Assignment | SavedLessonPlan | Omit<PendingGrade, "id" | "createdAt" | "status">;
+    type: "assignment" | "lesson" | "grade" | "schedule";
+    data: Assignment | SavedLessonPlan | Omit<PendingGrade, "id" | "createdAt" | "status"> | Omit<ScheduledLesson, "id">;
   };
 }
 
@@ -1922,11 +2007,14 @@ interface ChatSession {
 
 const INITIAL_MESSAGE: ChatMessage = {
   role: "assistant",
-  content: "Hello! I'm your AI teaching assistant. I can help you with:\n\n• **Create assignments** - \"create an assignment about [topic]\"\n• **Generate lesson plans** - \"make a lesson plan for [topic]\"\n• **Grade work** - \"grade this: [student work]\"\n• **Add to calendar** - \"schedule [assignment/lesson] for [date]\"\n• **Answer questions** - Ask me anything about teaching!\n\nWhat would you like to do?",
+  content: "Hello! I'm your AI teaching assistant. I can help you with:\n\n• **Create assignments** - \"create an assignment about [topic]\"\n• **Generate lesson plans** - \"make a lesson plan for [topic]\"\n• **Grade work** - \"grade this: [student work]\"\n• **Add to calendar** - \"schedule [title] for YYYY-MM-DD\"\n• **Answer questions** - Ask me anything about teaching!\n\nWhat would you like to do?",
   timestamp: new Date().toISOString()
 };
 
-function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, classes }: ChatTabProps) {
+// Used when work is graded from the chat, where no assignment rubric is picked.
+const CHAT_RUBRIC = "Accuracy (40 points)\nClarity (30 points)\nCompleteness (30 points)";
+
+function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, onAddToCalendar }: ChatTabProps) {
   const [message, setMessage] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [chatSessions, setChatSessions] = useState<ChatSession[]>(() => {
@@ -1949,6 +2037,12 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
     return null;
   });
   const [showHistory, setShowHistory] = useState(false);
+  // The id as it is now. State read after an await is the value from before it.
+  const sessionIdRef = useRef(currentSessionId);
+  const selectSession = (id: string | null) => {
+    sessionIdRef.current = id;
+    setCurrentSessionId(id);
+  };
 
   // Get current session's messages
   const currentSession = chatSessions.find(s => s.id === currentSessionId);
@@ -1976,50 +2070,32 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
       updatedAt: new Date().toISOString()
     };
     setChatSessions(prev => [newSession, ...prev]);
-    setCurrentSessionId(newSession.id);
+    selectSession(newSession.id);
     setShowHistory(false);
-  };
-
-  const updateCurrentSession = (newMessages: ChatMessage[], title?: string) => {
-    if (!currentSessionId) {
-      // Create a new session
-      const newSession: ChatSession = {
-        id: Date.now().toString(),
-        title: title || "New Chat",
-        messages: newMessages,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-      setChatSessions(prev => [newSession, ...prev]);
-      setCurrentSessionId(newSession.id);
-    } else {
-      setChatSessions(prev => prev.map(s =>
-        s.id === currentSessionId
-          ? { ...s, messages: newMessages, updatedAt: new Date().toISOString(), title: title || s.title }
-          : s
-      ));
-    }
   };
 
   const deleteSession = (id: string) => {
     setChatSessions(prev => prev.filter(s => s.id !== id));
-    if (currentSessionId === id) {
-      setCurrentSessionId(null);
+    if (sessionIdRef.current === id) {
+      selectSession(null);
     }
   };
 
   const loadSession = (id: string) => {
-    setCurrentSessionId(id);
+    selectSession(id);
     setShowHistory(false);
   };
 
   const detectIntent = (text: string): { type: string; topic?: string } => {
     const lower = text.toLowerCase();
+    // Commands that start the message win, whatever words the rest of it holds.
+    if (/^\s*grade (this|my|the)\b/.test(lower)) return { type: "grade" };
+    if (/^\s*schedule\b/.test(lower)) return { type: "schedule" };
     if (lower.includes("create") && (lower.includes("assignment") || lower.includes("quiz") || lower.includes("test"))) {
-      return { type: "assignment", topic: text.replace(/create|an?|assignment|quiz|test|about|for|on/gi, "").trim() };
+      return { type: "assignment", topic: text.replace(/\b(create|an?|assignment|quiz|test|about|for|on)\b/gi, "").replace(/\s+/g, " ").trim() };
     }
     if ((lower.includes("create") || lower.includes("make") || lower.includes("generate")) && (lower.includes("lesson") || lower.includes("plan"))) {
-      return { type: "lesson", topic: text.replace(/create|make|generate|a|lesson|plan|about|for|on/gi, "").trim() };
+      return { type: "lesson", topic: text.replace(/\b(create|make|generate|an?|lesson|plan|about|for|on)\b/gi, "").replace(/\s+/g, " ").trim() };
     }
     if (lower.includes("grade") && (lower.includes("this") || lower.includes("work") || lower.includes("submission"))) {
       return { type: "grade" };
@@ -2027,9 +2103,18 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
     return { type: "chat" };
   };
 
-  const addMessage = (newMsg: ChatMessage, sessionTitle?: string) => {
-    const updatedMessages = [...messages, newMsg];
-    updateCurrentSession(updatedMessages, sessionTitle);
+  // Appends to the session as it is at that moment. A reply to a deleted chat is dropped.
+  const appendMessage = (sessionId: string, newMsg: ChatMessage, title?: string, create = false) => {
+    setChatSessions(prev => {
+      const now = new Date().toISOString();
+      if (!prev.some(s => s.id === sessionId)) {
+        if (!create) return prev;
+        return [{ id: sessionId, title: title || "New Chat", messages: [INITIAL_MESSAGE, newMsg], createdAt: now, updatedAt: now }, ...prev];
+      }
+      return prev.map(s => s.id === sessionId
+        ? { ...s, messages: [...s.messages, newMsg], updatedAt: now, title: title || s.title }
+        : s);
+    });
   };
 
   const handleSend = async () => {
@@ -2042,13 +2127,50 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
 
     // Generate session title from first user message
     const sessionTitle = messages.length <= 1 ? userMessage.slice(0, 40) + (userMessage.length > 40 ? "..." : "") : undefined;
-    updateCurrentSession(updatedMessages, sessionTitle);
+    const sessionId = sessionIdRef.current ?? Date.now().toString();
+    selectSession(sessionId);
+    appendMessage(sessionId, userMsg, sessionTitle, true);
     setIsLoading(true);
+
+    const addMessage = (reply: ChatMessage) => appendMessage(sessionId, reply);
+    const say = (content: string, action?: ChatMessage["action"]) =>
+      addMessage({ role: "assistant", content, timestamp: new Date().toISOString(), action });
 
     const intent = detectIntent(userMessage);
 
     try {
-      if (intent.type === "assignment" && intent.topic) {
+      if (intent.type === "schedule") {
+        const found = userMessage.match(/schedule\s+(.+?)\s+(?:on|for)\s+(\d{4}-\d{2}-\d{2})/i);
+        const [title, date] = found ? [found[1].trim(), found[2]] : ["", ""];
+        if (!found || toDay(parseDay(date)) !== date) {
+          say("To put something on the calendar, write it like this: schedule Field Trip for 2026-05-14");
+        } else {
+          say(`${title} on ${showDay(date)} at 8:00 AM.\n\nClick below to put it on your calendar.`,
+            { type: "schedule", data: { title, subject: "General", date, time: "8:00 AM", duration: "45 min" } });
+        }
+      } else if (intent.type === "grade") {
+        const work = userMessage.replace(/^.*?\bgrade\b(\s+(this|my|the))?(\s+(work|submission))?\s*:?/i, "").trim();
+        if (!work) {
+          say("Paste the work after the command, like this: grade this: Plants make sugar from light.");
+        } else {
+          const response = await fetch("/api/grade", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ studentWork: work, rubric: CHAT_RUBRIC, assignmentType: "Work pasted in chat" }),
+          });
+          const data = await response.json();
+          if (data.error || !data.feedback) {
+            say(`Error: ${data.error || "No feedback came back."}`);
+          } else {
+            say(`${data.feedback}\n\nGraded against a general rubric: accuracy, clarity and completeness. Use the Grading tab for your own rubric.`,
+              { type: "grade", data: {
+                studentName: "Unnamed student", assignmentTitle: "Work pasted in chat", classSection: "", studentWork: work,
+                suggestedGrade: typeof data.suggestedGrade === "number" ? data.suggestedGrade : readScore(data.feedback, 100),
+                maxPoints: 100, aiFeedback: data.feedback,
+              } });
+          }
+        }
+      } else if (intent.type === "assignment" && intent.topic) {
         const response = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2077,7 +2199,7 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
               description: assignmentData.description || "",
               rubricCriteria,
               totalPoints: assignmentData.totalPoints || 100,
-              dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split("T")[0],
+              dueDate: toDay(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)),
             };
             addMessage({
               role: "assistant",
@@ -2147,12 +2269,14 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
       onCreateLessonPlan(msg.action.data as Omit<SavedLessonPlan, "id" | "createdAt">);
     } else if (msg.action.type === "grade") {
       onAddPendingGrade(msg.action.data as Omit<PendingGrade, "id" | "createdAt" | "status">);
+    } else if (msg.action.type === "schedule") {
+      onAddToCalendar(msg.action.data as Omit<ScheduledLesson, "id">);
     }
     // Update the message to remove the action button
-    const updatedMessages = messages.map((m, i) =>
-      i === index ? { ...m, content: m.content + "\n\n✅ **Added successfully!**", action: undefined } : m
-    );
-    updateCurrentSession(updatedMessages);
+    setChatSessions(prev => prev.map(s => s.id === currentSessionId
+      ? { ...s, updatedAt: new Date().toISOString(), messages: s.messages.map((m, i) =>
+          i === index ? { ...m, content: m.content + "\n\n✅ **Added successfully!**", action: undefined } : m) }
+      : s));
   };
 
   return (
@@ -2250,7 +2374,7 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
                         className={`w-full py-2 rounded-lg font-medium transition ${
                           msg.action.type === "assignment"
                             ? "bg-orange-600 hover:bg-orange-700 text-white"
-                            : msg.action.type === "lesson"
+                            : msg.action.type === "lesson" || msg.action.type === "schedule"
                             ? "bg-blue-600 hover:bg-blue-700 text-white"
                             : "bg-purple-600 hover:bg-purple-700 text-white"
                         }`}
@@ -2258,6 +2382,7 @@ function ChatTab({ onCreateAssignment, onCreateLessonPlan, onAddPendingGrade, cl
                         {msg.action.type === "assignment" && "➕ Add Assignment"}
                         {msg.action.type === "lesson" && "💾 Save Lesson Plan"}
                         {msg.action.type === "grade" && "📋 Add to Pending Grades"}
+                        {msg.action.type === "schedule" && "📅 Add to Calendar"}
                       </button>
                     </div>
                   )}
@@ -2536,12 +2661,26 @@ interface CalendarTabProps {
   onRemoveLesson: (id: string) => void;
   assignments: Assignment[];
   savedPlans: SavedLessonPlan[];
+  onSavePlan: (plan: Omit<SavedLessonPlan, "id" | "createdAt">) => string;
   classes: ClassSection[];
+  onAddClass: (classSection: Omit<ClassSection, "id">) => void;
+  onRemoveClass: (id: string) => void;
 }
 
-function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, assignments, savedPlans, classes }: CalendarTabProps) {
+function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, assignments, savedPlans, onSavePlan, classes, onAddClass, onRemoveClass }: CalendarTabProps) {
   const [currentDate, setCurrentDate] = useState(new Date());
   const [showAutoSchedule, setShowAutoSchedule] = useState(false);
+  const [scheduleError, setScheduleError] = useState("");
+  const [addingClass, setAddingClass] = useState(false);
+  const [className, setClassName] = useState("");
+
+  const saveClass = () => {
+    const name = className.trim();
+    if (!name) return;
+    onAddClass({ name, subject: "", grade: "", studentCount: 0, schedule: [] });
+    setClassName("");
+    setAddingClass(false);
+  };
   const [autoScheduleForm, setAutoScheduleForm] = useState({ topic: "", subject: "Math", grade: "5th Grade", lessonsPerWeek: "3", classSection: "" });
   const [isScheduling, setIsScheduling] = useState(false);
   const [viewingItem, setViewingItem] = useState<ScheduledLesson | null>(null);
@@ -2561,7 +2700,7 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
 
   const weekDates = getWeekDates();
 
-  const formatDate = (date: Date) => date.toISOString().split("T")[0];
+  const formatDate = toDay;
 
   const getLessonsForSlot = (date: Date, time: string) => {
     return scheduledLessons.filter(
@@ -2571,6 +2710,7 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
 
   const autoScheduleLessons = async () => {
     setIsScheduling(true);
+    setScheduleError("");
     try {
       const response = await fetch("/api/lesson", {
         method: "POST",
@@ -2582,7 +2722,16 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
         }),
       });
 
-      if (!response.ok) throw new Error("Failed to generate lesson");
+      const data = await response.json();
+      if (!response.ok || !data.lessonPlan) throw new Error(data.error || "Failed to generate lesson");
+
+      // Keep the plan the model wrote; every scheduled part opens it.
+      const lessonPlanId = onSavePlan({
+        topic: autoScheduleForm.topic,
+        subject: autoScheduleForm.subject,
+        grade: autoScheduleForm.grade,
+        content: data.lessonPlan,
+      });
 
       const lessonsPerWeek = parseInt(autoScheduleForm.lessonsPerWeek);
       const selectedClass = classes.find(c => c.id === autoScheduleForm.classSection);
@@ -2617,6 +2766,7 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
           date: formatDate(lessonDate),
           time: slot.time,
           duration: selectedClass?.schedule[0]?.duration || "45 min",
+          lessonPlanId,
         };
       });
 
@@ -2625,6 +2775,7 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
       setAutoScheduleForm({ topic: "", subject: "Math", grade: "5th Grade", lessonsPerWeek: "3", classSection: "" });
     } catch (error) {
       console.error("Auto-schedule error:", error);
+      setScheduleError(error instanceof Error ? error.message : "Failed to generate lesson");
     } finally {
       setIsScheduling(false);
     }
@@ -2722,7 +2873,7 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
                   >
                     <option value="">-- No class (manual times) --</option>
                     {classes.map(c => (
-                      <option key={c.id} value={c.id}>{c.name} - {c.subject} ({c.schedule.map(s => s.day).join(", ")})</option>
+                      <option key={c.id} value={c.id}>{c.name}</option>
                     ))}
                   </select>
                 </div>
@@ -2740,9 +2891,9 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
                   </select>
                 </div>
               </div>
-              {autoScheduleForm.classSection && (
-                <div className="p-3 bg-blue-50 dark:bg-blue-900/20 rounded-xl text-sm text-blue-700 dark:text-blue-300">
-                  <strong>Class Schedule:</strong> {classes.find(c => c.id === autoScheduleForm.classSection)?.schedule.map(s => `${s.day} ${s.time}`).join(" • ")}
+              {scheduleError && (
+                <div role="alert" className="p-3 bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-300 rounded-xl text-sm">
+                  {scheduleError}
                 </div>
               )}
               <button
@@ -2788,7 +2939,7 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
                 <h3 className="text-lg font-semibold text-slate-900 dark:text-white">{viewingItem.title.replace("📝 ", "")}</h3>
                 <div className="flex flex-wrap gap-2 mt-2 text-sm">
                   <span className="px-3 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 rounded-full">{viewingItem.subject}</span>
-                  <span className="px-3 py-1 bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300 rounded-full">{new Date(viewingItem.date).toLocaleDateString()}</span>
+                  <span className="px-3 py-1 bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300 rounded-full">{showDay(viewingItem.date)}</span>
                   <span className="px-3 py-1 bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 rounded-full">{viewingItem.time}</span>
                   <span className="px-3 py-1 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-full">{viewingItem.duration}</span>
                 </div>
@@ -2840,8 +2991,8 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
                 return null;
               })()}
 
-              {/* If no linked data, show basic info */}
-              {!viewingItem.assignmentId && !viewingItem.lessonPlanId && (
+              {/* If nothing linked still exists, show basic info */}
+              {!assignments.some(a => a.id === viewingItem.assignmentId) && !savedPlans.some(p => p.id === viewingItem.lessonPlanId) && (
                 <div className="p-4 bg-slate-50 dark:bg-slate-700/50 rounded-xl text-center text-slate-500 dark:text-slate-400">
                   <p>This is a scheduled item without additional details.</p>
                   <p className="text-sm mt-1">Create items from the Lessons or Assignments tab to include full details.</p>
@@ -2858,6 +3009,38 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
           </div>
         </div>
       )}
+
+      {/* Classes */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium text-slate-600 dark:text-slate-400">Classes:</span>
+        {classes.length === 0 && !addingClass && <span className="text-sm text-slate-500">none yet</span>}
+        {classes.map((c) => (
+          <span key={c.id} className="flex items-center gap-1 px-3 py-1 bg-white dark:bg-slate-800 rounded-full text-sm text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700">
+            {c.name}
+            <button onClick={() => onRemoveClass(c.id)} aria-label={`Remove class ${c.name}`} className="text-red-500 hover:text-red-700">
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        ))}
+        {addingClass ? (
+          <form onSubmit={(e) => { e.preventDefault(); saveClass(); }} className="flex items-center gap-2">
+            <input
+              autoFocus
+              value={className}
+              onChange={(e) => setClassName(e.target.value)}
+              maxLength={40}
+              placeholder="Class name (e.g., 7A)"
+              className="px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-sm"
+            />
+            <button type="submit" disabled={!className.trim()} className="px-3 py-1 bg-blue-600 text-white rounded-lg text-sm disabled:opacity-50">Save Class</button>
+            <button type="button" onClick={() => { setAddingClass(false); setClassName(""); }} className="text-sm text-slate-500">Cancel</button>
+          </form>
+        ) : (
+          <button onClick={() => setAddingClass(true)} className="flex items-center gap-1 px-3 py-1 text-sm text-blue-600 dark:text-blue-400">
+            <Plus className="h-3 w-3" /> Add Class
+          </button>
+        )}
+      </div>
 
       {/* Calendar Header */}
       <div className="bg-white dark:bg-slate-800 rounded-2xl p-4 shadow-sm border border-slate-200 dark:border-slate-700">
@@ -2944,7 +3127,7 @@ function CalendarTab({ scheduledLessons, setScheduledLessons, onRemoveLesson, as
                 <div>
                   <div className="font-medium text-slate-900 dark:text-white">{lesson.title}</div>
                   <div className="text-sm text-slate-500 dark:text-slate-400">
-                    {lesson.subject} • {new Date(lesson.date).toLocaleDateString()} at {lesson.time}
+                    {lesson.subject} • {showDay(lesson.date)} at {lesson.time}
                   </div>
                 </div>
                 <button
